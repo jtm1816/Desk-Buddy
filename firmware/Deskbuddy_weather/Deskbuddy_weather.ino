@@ -4000,12 +4000,12 @@ void loop() {
         if (!manualDimMode) {
           wakeDisplay();
         } else {
-          if (!handleHomeTouch(tx, ty) && !handleStocksTouch(tx, ty) && !handleStatusTouch(tx, ty) && !handleRadarTouch(tx, ty)) {
+          if (!handleHomeTouch(tx, ty) && !handleStocksTouch(tx, ty) && !handleStatusTouch(tx, ty) && !handleRadarTouch(tx, ty) && !handleWeatherRadarTouch(tx, ty)) {
             handleNavTouch(tx, ty);
           }
         }
       } else {
-        if (!handleHomeTouch(tx, ty) && !handleStocksTouch(tx, ty) && !handleStatusTouch(tx, ty) && !handleRadarTouch(tx, ty)) {
+        if (!handleHomeTouch(tx, ty) && !handleStocksTouch(tx, ty) && !handleStatusTouch(tx, ty) && !handleRadarTouch(tx, ty) && !handleWeatherRadarTouch(tx, ty)) {
           handleNavTouch(tx, ty);
         }
       }

@@ -1,6 +1,7 @@
 #pragma once
 #include <PNGdec.h>
 #include <new>
+#include <memory>
 #include "WeatherRadarMap.h"
 #include "WeatherRadarPalette.h"
 #include "WeatherRadarCertificates.h"
@@ -19,7 +20,7 @@ static const uint16_t WR_COLORS[] = {
 };
 static SemaphoreHandle_t wrMutex = nullptr;
 static TaskHandle_t wrTask = nullptr;
-static constexpr uint8_t WR_HISTORY = 13; // Inclusive endpoints: 120 minutes at 10-minute intervals.
+static constexpr uint8_t WR_HISTORY = 13; // Capacity for the upstream feed before quarter-hour selection.
 static constexpr time_t WR_HISTORY_SECONDS = 2 * 60 * 60;
 struct WrCachedFrame { time_t stamp; uint8_t *pixels; uint16_t storedBytes; bool packed; };
 static uint8_t wrDisplayPixels[WR_CROP_SIZE * WR_CROP_SIZE];
@@ -160,7 +161,11 @@ static bool wrFetchFrames(WrRemoteFrame *frames, uint8_t &count, char *error, si
     }
     previous = stamp;
     if (stamp < cutoff) continue;
-    frames[count].stamp = stamp; frames[count].path = path; ++count; previous = stamp;
+    time_t slot = (stamp + 450) / 900 * 900;
+    if (count && (frames[count - 1].stamp + 450) / 900 * 900 == slot) {
+      if (llabs(stamp - slot) <= llabs(frames[count - 1].stamp - slot))
+        frames[count - 1] = {stamp, path};
+    } else frames[count++] = {stamp, path};
   }
   return count > 0;
 }
@@ -246,8 +251,7 @@ static void wrPruneHistory(time_t oldest) {
   wrChanged = true;
 }
 
-static bool wrDownload(const String &path, WrPagedBuffer &buffer, char *error, size_t errorSize) {
-  String url = "https://tilecache.rainviewer.com" + path + "/256/7/33.47060/-82.50090/2/1_1.png";
+static bool wrDownloadUrl(const String &url, WrPagedBuffer &buffer, char *error, size_t errorSize) {
   WiFiClientSecure tls; tls.setCACert(ROOT_CAS); tls.setHandshakeTimeout(10);
   HTTPClient http; http.useHTTP10(true); http.setConnectTimeout(8000); http.setTimeout(10000);
   if (!http.begin(tls, url)) { snprintf(error, errorSize, "Image connection failed"); return false; }
@@ -265,8 +269,183 @@ static bool wrDownload(const String &path, WrPagedBuffer &buffer, char *error, s
     snprintf(error, errorSize, "%s", buffer.memoryError ? "Radar page allocation failed" : "Radar image incomplete");
     return false;
   }
-  if (buffer.used > 0) { ++wrDownloadCount; return true; }
-  return false;
+  return buffer.used > 0;
+}
+
+
+static constexpr int WR_FORECAST_SIZE = 24;
+static constexpr int WR_FORECAST_COUNT = 8;
+static constexpr char WR_CLOUD_URL[] =
+    "https://nowcoast.noaa.gov/geoserver/observations/satellite/ows"
+    "?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=goes_longwave_imagery"
+    "&STYLES=&SRS=EPSG:3857&BBOX=-9213310.00,3928584.32,-9154606.36,3987287.95"
+    "&WIDTH=48&HEIGHT=48&FORMAT=image/png&TRANSPARENT=TRUE";
+static constexpr char WR_IEM[] = "https://mesonet.agron.iastate.edu";
+struct WrForecastFrame {
+  time_t stamp;
+  uint8_t pixels[WR_FORECAST_SIZE * WR_FORECAST_SIZE];
+};
+static WrForecastFrame wrForecast[WR_FORECAST_COUNT] = {};
+static time_t wrForecastRun = 0;
+static int wrForecastIndex = -1;
+static bool wrForecastOnly = false;
+static uint8_t wrCloud[WR_CROP_SIZE * WR_CROP_SIZE];
+static uint32_t wrCloudUpdated = 0;
+
+static int wrCloudLine(PNGDRAW *line) {
+  auto *context = static_cast<WrDecodeContext *>(line->pUser);
+  uint16_t rgb[WR_CROP_SIZE];
+  context->png->getLineAsRGB565(line, rgb, PNG_RGB565_LITTLE_ENDIAN, 0);
+  for (int x = 0; x < WR_CROP_SIZE; ++x) {
+    // Fade the warmer background to transparent and retain cooler cloud tops.
+    int brightness = ((rgb[x] >> 5) & 63) * 255 / 63;
+    context->pixels[line->y * WR_CROP_SIZE + x] =
+        constrain((brightness - 100) * 15 / 90, 0, 15);
+  }
+  return 1;
+}
+
+static int wrForecastLine(PNGDRAW *line) {
+  // Zoom 7, tile 34/51. The Thomson center is at tile pixel (170.58, 91.73).
+  constexpr int left = 147, top = 68;
+  int y = line->y - top;
+  if (y < 0 || y >= WR_CROP_SIZE || y % 2) return 1;
+  auto *context = static_cast<WrDecodeContext *>(line->pUser);
+  for (int x = 0; x < WR_FORECAST_SIZE; ++x) {
+    const uint8_t *pixel = line->pPixels + (left + x * 2) * 4;
+    uint8_t alpha = (uint16_t(pixel[3]) * 15 + 127) / 255;
+    context->pixels[y / 2 * WR_FORECAST_SIZE + x] =
+        alpha ? (wrColorIndex(pixel[0], pixel[1], pixel[2]) << 4) | alpha : 0;
+  }
+  return 1;
+}
+
+static bool wrLoadLayer(const String &url, int size, PNG_DRAW_CALLBACK *draw, uint8_t *pixels) {
+  NetworkFetchGuard guard;
+  if (!radarWorkspace || !radarWorkspaceMutex) return false;
+  xSemaphoreTake(radarWorkspaceMutex, portMAX_DELAY);
+  bool success = false;
+  {
+    char error[44] = "";
+    WrPagedBuffer input(radarWorkspace);
+    if (wrDownloadUrl(url, input, error, sizeof(error))) {
+      PNG *decoder = new (std::nothrow) PNG;
+      if (decoder) {
+        wrPngSource = &input;
+        int opened = decoder->open("layer", wrOpenPaged, wrClosePaged, wrReadPaged, wrSeekPaged, draw);
+        decoder->setDictionary(radarWorkspace);
+        if (opened == PNG_SUCCESS && decoder->getWidth() == size && decoder->getHeight() == size &&
+            decoder->getBpp() == 8 && !decoder->isInterlaced() &&
+            (draw != wrForecastLine || decoder->getPixelType() == PNG_PIXEL_TRUECOLOR_ALPHA)) {
+          WrDecodeContext context{decoder, pixels};
+          success = decoder->decode(&context, PNG_CHECK_CRC) == PNG_SUCCESS;
+        }
+        if (opened == PNG_SUCCESS) decoder->close();
+        wrPngSource = nullptr;
+        delete decoder;
+      }
+    }
+  }
+  xSemaphoreGive(radarWorkspaceMutex);
+  return success;
+}
+
+static bool wrForecastMetadata(struct tm &model, time_t &run, int &limit) {
+  NetworkFetchGuard guard;
+  WiFiClientSecure tls; tls.setCACert(ROOT_CAS); tls.setHandshakeTimeout(10);
+  HTTPClient http; http.useHTTP10(true); http.setConnectTimeout(8000); http.setTimeout(10000);
+  if (!http.begin(tls, String(WR_IEM) + "/data/gis/images/4326/hrrr/refp_1080.json")) return false;
+  JsonDocument doc;
+  bool ok = http.GET() == HTTP_CODE_OK && !deserializeJson(doc, http.getStream());
+  http.end();
+  if (!ok) return false;
+  const char *stamp = doc["model_init_utc"] | "";
+  char *end = strptime(stamp, "%Y-%m-%dT%H:%M:%SZ", &model);
+  if (!end || *end) return false;
+  // The model timestamp is UTC. Avoid mktime, which uses the display timezone.
+  const int year = model.tm_year + 1900;
+  if (year < 2023 || year > 9999 || model.tm_mon < 0 || model.tm_mon > 11) return false;
+  constexpr int daysBeforeMonth[] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+  const bool leapYear = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+  const int nextMonth = model.tm_mon == 11 ? 365 : daysBeforeMonth[model.tm_mon + 1];
+  const int monthLength = nextMonth - daysBeforeMonth[model.tm_mon] + (leapYear && model.tm_mon == 1);
+  if (model.tm_mday < 1 || model.tm_mday > monthLength) return false;
+  const int lastYear = year - 1;
+  const int leapDays = lastYear / 4 - lastYear / 100 + lastYear / 400 - 477;
+  const int days = (year - 1970) * 365 + leapDays + daysBeforeMonth[model.tm_mon]
+      + (leapYear && model.tm_mon > 1) + model.tm_mday - 1;
+  run = time_t(int64_t(days) * 86400 + model.tm_hour * 3600 + model.tm_min * 60 + model.tm_sec);
+  limit = doc["forecast_minute"].as<int>();
+  return run >= 1700000000 && run <= time(nullptr) && limit > 0;
+}
+
+static void wrRefreshLayers() {
+  static uint32_t cloudTry = 0, forecastTry = 0;
+  uint32_t nowMs = millis();
+  if (!cloudTry || nowMs - cloudTry >= 300000) {
+    cloudTry = nowMs;
+    std::unique_ptr<uint8_t[]> pixels(new (std::nothrow) uint8_t[sizeof(wrCloud)]);
+    if (pixels && wrLoadLayer(WR_CLOUD_URL, WR_CROP_SIZE, wrCloudLine, pixels.get())) {
+      xSemaphoreTake(wrMutex, portMAX_DELAY);
+      memcpy(wrCloud, pixels.get(), sizeof(wrCloud)); wrCloudUpdated = millis(); wrChanged = true;
+      xSemaphoreGive(wrMutex);
+    }
+  }
+  if (forecastTry && nowMs - forecastTry < 60000) return;
+  forecastTry = nowMs;
+  struct tm model = {};
+  time_t run = 0;
+  int modelLimit = 0;
+  if (!wrForecastMetadata(model, run, modelLimit)) return;
+  time_t now = time(nullptr);
+  int first = ((now - run) / 900 + 1) * 15;
+  int last = min(modelLimit, int((now + 7200 - run) / 60));
+  char label[16]; strftime(label, sizeof(label), "%Y%m%d%H%M", &model);
+  for (int minute = first; minute <= last; minute += 15) {
+    time_t stamp = run + minute * 60;
+    // A quarter hour always maps to the same slot until it expires.
+    int slot = (stamp / 900) % WR_FORECAST_COUNT;
+    xSemaphoreTake(wrMutex, portMAX_DELAY);
+    bool cached = wrForecastRun == run && wrForecast[slot].stamp == stamp;
+    xSemaphoreGive(wrMutex);
+    if (cached) continue;
+    char path[90]; snprintf(path, sizeof(path), "/cache/tile.py/1.0.0/hrrr::REFP-F%04d-%s/7/34/51.png", minute, label);
+    WrForecastFrame frame{};
+    if (!wrLoadLayer(String(WR_IEM) + path, 256, wrForecastLine, frame.pixels)) continue;
+    frame.stamp = stamp;
+    xSemaphoreTake(wrMutex, portMAX_DELAY);
+    if (wrForecastRun != run) {
+      for (auto &old : wrForecast) old.stamp = 0;
+      wrForecastIndex = -1;
+      wrForecastRun = run;
+    }
+    wrForecast[slot] = frame; wrChanged = true;
+    xSemaphoreGive(wrMutex);
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
+
+// Select the earliest valid forecast strictly after the supplied timestamp.
+static int wrNextForecast(time_t after) {
+  int next = -1;
+  time_t now = time(nullptr);
+  for (int i = 0; i < WR_FORECAST_COUNT; ++i) {
+    time_t stamp = wrForecast[i].stamp;
+    if (stamp > after && stamp > now && stamp <= now + 7200 &&
+        (next < 0 || stamp < wrForecast[next].stamp)) next = i;
+  }
+  return next;
+}
+
+static bool handleWeatherRadarTouch(int x, int y) {
+  if (currentPage != PAGE_WEATHER_RADAR || x < 8 || x >= 120 || y < TOPBAR_H || y >= WR_Y + 12 ||
+      !wrMutex || xSemaphoreTake(wrMutex, 0) != pdTRUE) return false;
+  wrForecastOnly = !wrForecastOnly;
+  wrForecastIndex = wrForecastOnly ? wrNextForecast(0) : -1;
+  if (!wrForecastOnly && wrFrameCount) wrSelectFrame(wrFrameCount - 1);
+  wrLastAnimationMs = millis(); wrChanged = true;
+  xSemaphoreGive(wrMutex);
+  return true;
 }
 
 static void wrWorker(void *) {
@@ -307,7 +486,10 @@ static void wrWorker(void *) {
             xSemaphoreTake(radarWorkspaceMutex, portMAX_DELAY);
             {
             WrPagedBuffer download(dictionary);
-            if (wrDownload(requested[frame].path, download, error, sizeof(error))) {
+            String url = "https://tilecache.rainviewer.com" + requested[frame].path +
+                "/256/7/33.47060/-82.50090/2/1_1.png";
+            if (wrDownloadUrl(url, download, error, sizeof(error))) {
+              ++wrDownloadCount;
               PNG *decoder = new (std::nothrow) PNG;
               if (!decoder) snprintf(error, sizeof(error), "Radar state allocation failed");
               else {
@@ -342,6 +524,8 @@ static void wrWorker(void *) {
         vTaskDelay(pdMS_TO_TICKS(100));
       }
     }
+    if (wifiEnabled && WiFi.status() == WL_CONNECTED && time(nullptr) >= 1700000000)
+      wrRefreshLayers();
     xSemaphoreTake(wrMutex, portMAX_DELAY);
     // A successful refresh includes every requested timestamp, even when some
     // frames were already cached. Partial history must not report success.
@@ -415,11 +599,17 @@ static void weatherRadarService() {
   bool canRefresh = !wifiSetupOpen && wifiEnabled && WiFi.status() == WL_CONNECTED && time(nullptr) >= 1700000000;
   if (canRefresh && (!wrLastTry || millis() - wrLastTry >= WR_INTERVAL)) weatherRadarRequest();
   if (xSemaphoreTake(wrMutex, 0) == pdTRUE) {
-    if (visible && wrFrameCount > 1) {
-      uint32_t hold = wrFrameIndex == wrFrameCount - 1 ? 1500 : 750;
+    if (visible && (wrFrameCount || wrNextForecast(0) >= 0 || wrForecastIndex >= 0)) {
+      bool forecast = wrForecastIndex >= 0;
+      uint32_t hold = !forecast && wrFrameCount && wrFrameIndex == wrFrameCount - 1 ? 1500 : 750;
       if (millis() - wrLastAnimationMs >= hold) {
-        wrSelectFrame((wrFrameIndex + 1) % wrFrameCount); wrLastAnimationMs = millis();
-        ++wrAnimationSteps; wrChanged = true;
+        if (forecast || wrForecastOnly || !wrFrameCount || wrFrameIndex == wrFrameCount - 1) {
+          int next = wrNextForecast(forecast ? wrForecast[wrForecastIndex].stamp : 0);
+          if (next < 0 && (wrForecastOnly || !wrFrameCount)) next = wrNextForecast(0);
+          if (next < 0 && wrFrameCount && !wrForecastOnly) wrSelectFrame(0);
+          wrForecastIndex = next;
+        } else wrSelectFrame(wrFrameIndex + 1);
+        wrLastAnimationMs = millis(); ++wrAnimationSteps; wrChanged = true;
       }
     } // Keep history and refresh it in the background; animate only when visible.
     xSemaphoreGive(wrMutex);
@@ -444,13 +634,16 @@ static void updateWeatherRadarDynamic(bool force = false) {
   if (force) tft.fillRect(0, TOPBAR_H, SCREEN_W, SCREEN_H - NAV_H - TOPBAR_H, COL_BG);
   else tft.fillRect(0, TOPBAR_H, SCREEN_W, WR_Y - TOPBAR_H, COL_BG);
   tft.setTextDatum(TL_DATUM); tft.setTextColor(COL_TEXT, COL_BG);
-  tft.drawString("Thomson, GA | 15mi N", 8, 36, 1);
+  tft.drawString(wrForecastOnly ? "Forecast only" : "Past + Forecast", 8, 36, 1);
+  bool forecast = wrForecastIndex >= 0 && wrForecast[wrForecastIndex].stamp > time(nullptr);
+  bool showObserved = !forecast && !wrForecastOnly && wrValid;
+  bool clouds = !forecast && !wrForecastOnly && wrCloudUpdated && millis() - wrCloudUpdated < 1800000;
   char frame[20] = "Loading...";
-  if (wrValid && wrFrameTime) {
-    time_t shown = wrFrames[wrFrameIndex].stamp;
+  if (forecast || (showObserved && wrFrameTime)) {
+    time_t shown = forecast ? wrForecast[wrForecastIndex].stamp : wrFrames[wrFrameIndex].stamp;
     struct tm frameLocalTime; localtime_r(&shown, &frameLocalTime);
     char clockText[12]; strftime(clockText, sizeof(clockText), "%I:%M %p", &frameLocalTime);
-    snprintf(frame, sizeof(frame), "%u/%u %s", unsigned(wrFrameIndex + 1), unsigned(wrFrameCount), clockText);
+    snprintf(frame, sizeof(frame), "%s %s", forecast ? "Fcst" : "Obs", clockText);
   } else if (!wrBusy) snprintf(frame, sizeof(frame), "Unavailable");
   tft.drawRightString(frame, 232, 36, 1);
   const float span = 30.0f * 1609.344f /
@@ -464,10 +657,16 @@ static void updateWeatherRadarDynamic(bool force = false) {
       int sx = int(origin + (x + 0.5f) * span / WR_SIZE) - WR_CROP_START;
       int sy = int(origin + (y + 0.5f) * span / WR_SIZE) - WR_CROP_START;
       bool inside = (x - 95.5f) * (x - 95.5f) + (y - 95.5f) * (y - 95.5f) <= 96 * 96;
-      uint8_t overlay = wrValid && wrOverlay && inside && sx >= 0 && sx < WR_CROP_SIZE && sy >= 0 && sy < WR_CROP_SIZE ?
-          wrOverlay[sy * WR_CROP_SIZE + sx] : 0;
-      uint8_t color = overlay >> 4;
       bool label = pgm_read_byte(WR_LABEL_MASK + index / 8) & (0x80 >> (index & 7));
+      uint8_t overlay = 0;
+      if (inside && !label && sx >= 0 && sx < WR_CROP_SIZE && sy >= 0 && sy < WR_CROP_SIZE) {
+        int cropIndex = sy * WR_CROP_SIZE + sx;
+        if (clouds) base = wrBlend(0xAD75, base, wrCloud[cropIndex]);
+        if (forecast)
+          overlay = wrForecast[wrForecastIndex].pixels[sy / 2 * WR_FORECAST_SIZE + sx / 2];
+        else if (showObserved && wrOverlay) overlay = wrOverlay[cropIndex];
+      }
+      uint8_t color = overlay >> 4;
       row[x] = color && color < sizeof(WR_COLORS) / sizeof(WR_COLORS[0]) && !label ?
           wrBlend(WR_COLORS[color], base, overlay & 15) : base;
     }
@@ -476,8 +675,8 @@ static void updateWeatherRadarDynamic(bool force = false) {
   tft.drawCircle(WR_X + 96, WR_Y + 96, 4, TFT_BLACK);
   tft.drawCircle(WR_X + 96, WR_Y + 96, 3, COL_ACCENT);
   bool stale = wrValid && time(nullptr) - wrFrameTime > 1800;
-  if (!wrValid || stale || wrError[0]) {
-    const char *message = !wrValid ? (wrBusy ? "Loading radar..." : "Radar unavailable / retrying") :
+  if (!forecast && (wrForecastOnly || !wrValid || stale || wrError[0])) {
+    const char *message = wrForecastOnly ? (wrBusy ? "Loading forecast..." : "Forecast unavailable") : !wrValid ? (wrBusy ? "Loading radar..." : "Radar unavailable / retrying") :
         stale ? "STALE RADAR" : "Update failed / retrying";
     tft.fillRoundRect(31, 52, 178, 14, 3, TFT_BLACK);
     tft.setTextColor(stale || wrError[0] ? TFT_YELLOW : COL_TEXT, TFT_BLACK);
@@ -490,7 +689,8 @@ static void updateWeatherRadarDynamic(bool force = false) {
   tft.setTextColor(COL_DIM, COL_BG);
   tft.drawString("Light", 8, 256, 1); tft.drawRightString("Heavy", 109, 256, 1);
   tft.drawString("Light", 124, 256, 1); tft.drawRightString("Heavy", 228, 256, 1);
-  tft.drawCentreString("RainViewer | (c) OSM contributors", 120, 267, 1);
+  tft.drawCentreString(forecast ? "IEM HRRR | (c) OSM contributors" :
+      clouds ? "RainViewer | Latest GOES | OSM" : "RainViewer | (c) OSM contributors", 120, 267, 1);
   xSemaphoreGive(wrMutex);
 }
 
@@ -499,7 +699,9 @@ static void drawWeatherRadarPageFull() {
   // Opening the page uses the newest cached frame immediately. The background
   // scheduler handles refresh timing, so tab changes never force redownloads.
   if (wrMutex && xSemaphoreTake(wrMutex, 0) == pdTRUE) {
-    if (wrFrameCount) { wrSelectFrame(wrFrameCount - 1); wrLastAnimationMs = millis(); wrChanged = true; }
+    wrForecastIndex = wrForecastOnly || !wrFrameCount ? wrNextForecast(0) : -1;
+    if (!wrForecastOnly && wrFrameCount) wrSelectFrame(wrFrameCount - 1);
+    wrLastAnimationMs = millis(); wrChanged = true;
     xSemaphoreGive(wrMutex);
   }
   updateWeatherRadarDynamic(true);

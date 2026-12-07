@@ -1,5 +1,13 @@
 # Changes
 
+## 2026-12-07 - forecast radar and satellite clouds
+
+- Select observed precipitation in 15-minute slots over the previous two hours and show each scan's actual timestamp.
+- Animate HRRR forecast frames up to two hours ahead and show their valid times. Tap Past + Forecast to switch to Forecast only.
+- Display the latest available NOAA GOES cloud overlay beneath observed precipitation.
+- Built with Arduino-ESP32 3.3.12 for the ST7789 Huge App target. The user confirmed uploading the build to the device.
+
+
 ## 2026-11-10 - two-hour weather radar and background updates
 
 - Expanded weather history from seven frames (one hour) to up to thirteen frames (two hours).
